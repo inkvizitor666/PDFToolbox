@@ -1,0 +1,27 @@
+﻿# Build outputs
+bin/
+obj/
+*.dll
+*.exe
+*.pdb
+
+# Visual Studio / VS Code
+.vs/
+.vscode/
+*.user
+*.suo
+*.sln.docstates
+
+# NuGet
+packages/
+
+# OS files
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# User-specific settings
+*.userprefs
+
+# Logs
+*.log
