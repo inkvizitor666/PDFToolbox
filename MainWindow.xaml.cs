@@ -6,6 +6,7 @@ using System.Collections.Specialized;
 using System.ComponentModel;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -180,18 +181,35 @@ namespace PdfToolbox
             return template;
         }
 
-        // ===== ПРОГРЕСС-БАР =====
+        // ===== ПРОГРЕСС-БАР И ОТМЕНА =====
+        private CancellationTokenSource _cancellationTokenSource;
+
         private void ShowProgress(string label)
         {
+            _cancellationTokenSource?.Dispose();
+            _cancellationTokenSource = new CancellationTokenSource();
             ProgressBorder.Visibility = Visibility.Visible;
             ProgressBar.Value = 0;
             ProgressText.Text = "0%";
             StatusText.Text = label;
+            CancelButton.IsEnabled = true;
         }
 
         private void HideProgress()
         {
             ProgressBorder.Visibility = Visibility.Collapsed;
+            _cancellationTokenSource?.Dispose();
+            _cancellationTokenSource = null;
+        }
+
+        private CancellationToken CancellationToken =>
+            _cancellationTokenSource?.Token ?? CancellationToken.None;
+
+        private void Cancel_Click(object sender, RoutedEventArgs e)
+        {
+            _cancellationTokenSource?.Cancel();
+            CancelButton.IsEnabled = false;
+            StatusText.Text = "Отмена...";
         }
 
         private Progress<int> CreateProgress()
@@ -201,6 +219,36 @@ namespace PdfToolbox
                 ProgressBar.Value = percent;
                 ProgressText.Text = percent + "%";
             });
+        }
+
+        /// <summary>
+        /// Запускает долгую операцию в фоне с прогрессом и возможностью отмены.
+        /// Возвращает true, если операция завершилась успешно.
+        /// </summary>
+        private async Task<bool> RunAsync(Action<IProgress<int>, CancellationToken> work, string label)
+        {
+            ShowProgress(label);
+            var progress = CreateProgress();
+            try
+            {
+                await Task.Run(() => work(progress, CancellationToken));
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                StatusText.Text = "Операция отменена.";
+                return false;
+            }
+            catch (Exception ex)
+            {
+                StatusText.Text = "Ошибка: " + ex.Message;
+                MessageBox.Show(ex.Message, "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return false;
+            }
+            finally
+            {
+                HideProgress();
+            }
         }
 
         // ===== ГОРЯЧИЕ КЛАВИШИ =====
@@ -340,19 +388,19 @@ namespace PdfToolbox
             var pdfs = files.Where(f => f.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)).ToList();
             if (pdfs.Count == 0) { StatusText.Text = "PDF-файлы не найдены."; return; }
 
-            ShowProgress("Загрузка страниц...");
             int baseIndex = _pages.Count > 0 ? _pages.Max(p => p.FileIndex) + 1 : 0;
+            var loaded = new List<PageItem>();
 
-            var loaded = await Task.Run(() =>
+            bool ok = await RunAsync((progress, cancellationToken) =>
             {
-                var list = new List<PageItem>();
                 for (int fi = 0; fi < pdfs.Count; fi++)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     try
                     {
-                        using (var doc = PdfiumDoc.Load(pdfs[fi]))
-                            for (int pi = 0; pi < doc.PageCount; pi++)
-                                list.Add(BuildPageItem(doc, pi, pdfs[fi], baseIndex + fi, 0));
+                        var doc = PdfDocumentCache.Get(pdfs[fi]);
+                        for (int pi = 0; pi < doc.PageCount; pi++)
+                            loaded.Add(BuildPageItem(doc, pi, pdfs[fi], baseIndex + fi, 0));
                     }
                     catch (Exception ex)
                     {
@@ -360,14 +408,15 @@ namespace PdfToolbox
                             MessageBox.Show("Не удалось открыть " + Path.GetFileName(pdfs[fi]) + ": " + ex.Message,
                                             "Ошибка", MessageBoxButton.OK, MessageBoxImage.Warning));
                     }
+                    progress?.Report((fi + 1) * 100 / pdfs.Count);
                 }
-                return list;
-            });
+            }, "Загрузка страниц...");
+
+            if (!ok) return;
 
             PushUndoState();
             foreach (var p in loaded) _pages.Add(p);
             MarkAsDirty();
-            HideProgress();
             StatusText.Text = "Загружено страниц: " + _pages.Count + ". Тащи листы мышкой, ↺/↻ — поворот, «СОХРАНИТЬ» — сборка.";
         }
 
@@ -378,53 +427,40 @@ namespace PdfToolbox
             int h = Math.Max(1, (int)(size.Height / size.Width * w));
             using (var bmp = doc.Render(index, w, h, true))
             {
-                if (rotation != 0) bmp.RotateFlip(FlipType(rotation));
-                using (var ms = new MemoryStream())
+                if (rotation != 0) bmp.RotateFlip(PdfDocumentCache.ToRotateFlip(rotation));
+                return new PageItem
                 {
-                    bmp.Save(ms, ImageFormat.Png);
-                    ms.Position = 0;
-                    var img = new BitmapImage();
-                    img.BeginInit();
-                    img.CacheOption = BitmapCacheOption.OnLoad;
-                    img.StreamSource = ms;
-                    img.EndInit();
-                    img.Freeze();
-                    return new PageItem { FileIndex = fileIndex, PageIndex = index, SourceFile = path, Thumbnail = img, Rotation = rotation };
-                }
+                    FileIndex = fileIndex,
+                    PageIndex = index,
+                    SourceFile = path,
+                    Thumbnail = ToBitmapImage(bmp),
+                    Rotation = rotation
+                };
             }
         }
 
-        private static System.Drawing.RotateFlipType FlipType(int rot) => rot switch
-        {
-            90 => System.Drawing.RotateFlipType.Rotate90FlipNone,
-            180 => System.Drawing.RotateFlipType.Rotate180FlipNone,
-            270 => System.Drawing.RotateFlipType.Rotate270FlipNone,
-            _ => System.Drawing.RotateFlipType.RotateNoneFlipNone
-        };
-
         private static ImageSource RenderThumbnail(string path, int index, int rotation)
         {
-            using (var doc = PdfiumDoc.Load(path))
+            var size = PdfDocumentCache.GetPageSize(path, index);
+            int w = 150;
+            int h = Math.Max(1, (int)(size.Height / size.Width * w));
+            using (var bmp = PdfDocumentCache.Render(path, index, w, h, rotation))
+                return ToBitmapImage(bmp);
+        }
+
+        private static BitmapImage ToBitmapImage(System.Drawing.Image image)
+        {
+            using (var ms = new MemoryStream())
             {
-                var size = doc.PageSizes[index];
-                int w = 150;
-                int h = Math.Max(1, (int)(size.Height / size.Width * w));
-                using (var bmp = doc.Render(index, w, h, true))
-                {
-                    if (rotation != 0) bmp.RotateFlip(FlipType(rotation));
-                    using (var ms = new MemoryStream())
-                    {
-                        bmp.Save(ms, ImageFormat.Png);
-                        ms.Position = 0;
-                        var img = new BitmapImage();
-                        img.BeginInit();
-                        img.CacheOption = BitmapCacheOption.OnLoad;
-                        img.StreamSource = ms;
-                        img.EndInit();
-                        img.Freeze();
-                        return img;
-                    }
-                }
+                image.Save(ms, ImageFormat.Png);
+                ms.Position = 0;
+                var img = new BitmapImage();
+                img.BeginInit();
+                img.CacheOption = BitmapCacheOption.OnLoad;
+                img.StreamSource = ms;
+                img.EndInit();
+                img.Freeze();
+                return img;
             }
         }
 
@@ -461,28 +497,11 @@ namespace PdfToolbox
 
         private static ImageSource RenderFullPage(string path, int index, int rotation)
         {
-            using (var doc = PdfiumDoc.Load(path))
-            {
-                var size = doc.PageSizes[index];
-                int w = (int)(size.Width * 3);
-                int h = (int)(size.Height * 3);
-                using (var bmp = doc.Render(index, w, h, true))
-                {
-                    if (rotation != 0) bmp.RotateFlip(FlipType(rotation));
-                    using (var ms = new MemoryStream())
-                    {
-                        bmp.Save(ms, ImageFormat.Png);
-                        ms.Position = 0;
-                        var img = new BitmapImage();
-                        img.BeginInit();
-                        img.CacheOption = BitmapCacheOption.OnLoad;
-                        img.StreamSource = ms;
-                        img.EndInit();
-                        img.Freeze();
-                        return img;
-                    }
-                }
-            }
+            var size = PdfDocumentCache.GetPageSize(path, index);
+            int w = Math.Max(1, (int)(size.Width * 3));
+            int h = Math.Max(1, (int)(size.Height * 3));
+            using (var bmp = PdfDocumentCache.Render(path, index, w, h, rotation))
+                return ToBitmapImage(bmp);
         }
 
         // ===== ФАЙЛЫ ИЗ ПРОВОДНИКА =====
@@ -719,18 +738,16 @@ namespace PdfToolbox
 
             string finalPath = GetUniqueFileName(saveDlg.FileName);
             bool renamed = !string.Equals(finalPath, saveDlg.FileName, StringComparison.OrdinalIgnoreCase);
-
-            ShowProgress("Сохранение...");
-            var progress = CreateProgress();
             var order = _pages.ToList();
-            await Task.Run(() => PdfHelper.MergePagesByOrder(order, finalPath, progress));
-            HideProgress();
-            MarkAsClean();
 
-            if (renamed)
-                StatusText.Text = "Готово! Файл \"" + Path.GetFileName(saveDlg.FileName) + "\" уже существовал. Сохранено как: " + Path.GetFileName(finalPath);
-            else
-                StatusText.Text = "Готово! Сохранено: " + finalPath;
+            bool ok = await RunAsync((progress, cancellationToken) =>
+                PdfHelper.MergePagesByOrder(order, finalPath, progress, cancellationToken), "Сохранение...");
+            if (!ok) return;
+
+            MarkAsClean();
+            StatusText.Text = renamed
+                ? "Готово! Файл \"" + Path.GetFileName(saveDlg.FileName) + "\" уже существовал. Сохранено как: " + Path.GetFileName(finalPath)
+                : "Готово! Сохранено: " + finalPath;
         }
 
         private static string GetUniqueFileName(string path)
@@ -758,11 +775,54 @@ namespace PdfToolbox
             var folder = new System.Windows.Forms.FolderBrowserDialog();
             if (folder.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
 
-            ShowProgress("Разделение...");
-            var progress = CreateProgress();
-            await Task.Run(() => PdfHelper.SplitPdf(dlg.FileName, folder.SelectedPath, progress));
-            HideProgress();
-            StatusText.Text = "Готово! Папка: " + folder.SelectedPath;
+            bool ok = await RunAsync((progress, cancellationToken) =>
+                PdfHelper.SplitPdf(dlg.FileName, folder.SelectedPath, progress, cancellationToken), "Разделение...");
+            if (ok) StatusText.Text = "Готово! Папка: " + folder.SelectedPath;
+        }
+
+        private async void Extract_Click(object sender, RoutedEventArgs e)
+        {
+            var dlg = new OpenFileDialog { Filter = "PDF файлы|*.pdf" };
+            SetupDialog(dlg);
+            if (dlg.ShowDialog() != true) return;
+            RememberFolder(dlg.FileName);
+
+            int pageCount;
+            try { pageCount = PdfDocumentCache.GetPageCount(dlg.FileName); }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Не удалось открыть файл: " + ex.Message, "Ошибка",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            var rangeWindow = new RangeWindow(pageCount) { Owner = this };
+            if (rangeWindow.ShowDialog() != true) return;
+
+            var pages = PdfHelper.ParsePageRanges(rangeWindow.RangeText, pageCount);
+            if (pages.Count == 0)
+            {
+                MessageBox.Show("Не удалось распознать номера страниц.", "Ошибка",
+                    MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            var saveDlg = new SaveFileDialog
+            {
+                Filter = "PDF файл|*.pdf",
+                FileName = Path.GetFileNameWithoutExtension(dlg.FileName) + "_pages.pdf",
+                OverwritePrompt = false
+            };
+            SetupDialog(saveDlg);
+            if (saveDlg.ShowDialog() != true) return;
+            RememberFolder(saveDlg.FileName);
+
+            string finalPath = GetUniqueFileName(saveDlg.FileName);
+            bool ok = await RunAsync((progress, cancellationToken) =>
+                PdfHelper.ExtractPages(dlg.FileName, finalPath, pages, progress, cancellationToken),
+                "Извлечение страниц...");
+            if (ok)
+                StatusText.Text = "Готово! Извлечено страниц: " + pages.Count + ". Сохранено: " + finalPath;
         }
 
         private async void ImgToPdf_Click(object sender, RoutedEventArgs e)
@@ -776,10 +836,10 @@ namespace PdfToolbox
             if (saveDlg.ShowDialog() != true) return;
             RememberFolder(saveDlg.FileName);
 
-            ShowProgress("Создание PDF...");
-            await Task.Run(() => PdfHelper.ImagesToPdf(new List<string>(dlg.FileNames), saveDlg.FileName));
-            HideProgress();
-            StatusText.Text = "Готово! Сохранено: " + saveDlg.FileName;
+            var images = new List<string>(dlg.FileNames);
+            bool ok = await RunAsync((progress, cancellationToken) =>
+                PdfHelper.ImagesToPdf(images, saveDlg.FileName, progress, cancellationToken), "Создание PDF...");
+            if (ok) StatusText.Text = "Готово! Сохранено: " + saveDlg.FileName;
         }
 
         private async void PdfToImg_Click(object sender, RoutedEventArgs e)
@@ -794,12 +854,11 @@ namespace PdfToolbox
             var folder = new System.Windows.Forms.FolderBrowserDialog();
             if (folder.ShowDialog() != System.Windows.Forms.DialogResult.OK) return;
 
-            ShowProgress("Конвертация в JPG (" + q.Dpi + " DPI, " + q.JpegQuality + "%)...");
-            var progress = CreateProgress();
             int dpi = q.Dpi, quality = q.JpegQuality;
-            await Task.Run(() => PdfHelper.PdfToImages(dlg.FileName, folder.SelectedPath, dpi, quality, progress));
-            HideProgress();
-            StatusText.Text = "Готово! Папка: " + folder.SelectedPath;
+            bool ok = await RunAsync((progress, cancellationToken) =>
+                PdfHelper.PdfToImages(dlg.FileName, folder.SelectedPath, dpi, quality, progress, cancellationToken),
+                "Конвертация в JPG (" + dpi + " DPI, " + quality + "%)...");
+            if (ok) StatusText.Text = "Готово! Папка: " + folder.SelectedPath;
         }
 
         private async void Compress_Click(object sender, RoutedEventArgs e)
@@ -824,20 +883,31 @@ namespace PdfToolbox
 
             string finalPath = GetUniqueFileName(saveDlg.FileName);
             long originalSize = new FileInfo(dlg.FileName).Length;
-
-            ShowProgress("Сжатие (качество " + compressDlg.JpegQuality + "%, " + compressDlg.Dpi + " DPI)...");
-            var progress = CreateProgress();
+            CompressionMode mode = compressDlg.Mode;
             int quality = compressDlg.JpegQuality, dpi = compressDlg.Dpi;
-            await Task.Run(() => PdfHelper.CompressPdf(dlg.FileName, finalPath, quality, dpi, progress));
-            HideProgress();
+
+            int rasterized = -1;
+            bool ok = await RunAsync((progress, cancellationToken) =>
+                rasterized = PdfHelper.CompressPdf(dlg.FileName, finalPath, quality, dpi, mode, progress, cancellationToken),
+                "Сжатие (качество " + quality + "%, " + dpi + " DPI)...");
+            if (!ok) return;
 
             long compressedSize = new FileInfo(finalPath).Length;
             double ratio = (1.0 - (double)compressedSize / originalSize) * 100;
+            string sizeInfo = " Было: " + originalSize / 1024 + " КБ, стало: " + compressedSize / 1024 + " КБ.";
 
-            if (ratio > 0)
-                StatusText.Text = "Готово! Сжато на " + ratio.ToString("F1") + "%. Было: " + originalSize / 1024 + " КБ, стало: " + compressedSize / 1024 + " КБ";
+            if (mode == CompressionMode.Smart)
+            {
+                StatusText.Text = rasterized == 0
+                    ? "Готово! Страниц-сканов нет — документ уже оптимален, текст не тронут."
+                    : "Готово! Пересжато страниц-сканов: " + rasterized + "." + sizeInfo;
+            }
             else
-                StatusText.Text = "Готово! Файл уже оптимизирован. Размер: " + compressedSize / 1024 + " КБ";
+            {
+                StatusText.Text = ratio > 0
+                    ? "Готово! Сжато на " + ratio.ToString("F1") + "%." + sizeInfo
+                    : "Готово! Файл уже оптимизирован. Размер: " + compressedSize / 1024 + " КБ";
+            }
         }
 
         // ===== КОНТЕКСТНОЕ МЕНЮ =====
@@ -866,8 +936,8 @@ namespace PdfToolbox
                 PushUndoState();
                 var newPage = await Task.Run(() =>
                 {
-                    using (var doc = PdfiumDoc.Load(dlg.FileName))
-                        return BuildPageItem(doc, page.PageIndex % doc.PageCount, dlg.FileName, page.FileIndex, page.Rotation);
+                    var doc = PdfDocumentCache.Get(dlg.FileName);
+                    return BuildPageItem(doc, page.PageIndex % doc.PageCount, dlg.FileName, page.FileIndex, page.Rotation);
                 });
 
                 int index = _pages.IndexOf(page);

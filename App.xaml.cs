@@ -37,5 +37,12 @@ namespace PdfToolbox
             catch { }
             MessageBox.Show(msg, "Ошибка PDF Toolbox", MessageBoxButton.OK, MessageBoxImage.Error);
         }
+
+        protected override void OnExit(ExitEventArgs e)
+        {
+            // освобождаем файлы PDF, которые держит кэш
+            PdfDocumentCache.Clear();
+            base.OnExit(e);
+        }
     }
 }
